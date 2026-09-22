@@ -7,11 +7,16 @@ immediately invoked with kAllow through Chrome's own wrapper lambda (so the
 UMA histogram still records "allowed" and the callback chain stays intact).
 
 Usage:
-    uv run auto_allow.py            # hook until Ctrl-C
+    uv run auto_allow.py            # supervise: hook now, re-hook on restart
     uv run auto_allow.py --status   # just show resolved offsets and exit
 
 Chrome updates change the binary, so offsets are recomputed automatically via
 find_offsets.py whenever the build id changes.
+
+Supervision: browser processes are rescanned every couple of seconds. If
+Chrome quits (sessions detach) and is relaunched, the new browser process is
+attached and hooked automatically; if Chrome was updated meanwhile, offsets
+are re-resolved first.
 
 macOS notes:
   - The code lives in the "Google Chrome Framework" dylib (arm64 slice).
@@ -24,8 +29,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -96,21 +103,41 @@ send('[auto-allow] hooked AcceptDebugging @ ' + ACCEPT_DEBUGGING +
 """
 
 
-def load_offsets() -> dict:
-    if OFFSETS_FILE.exists():
-        data = json.loads(OFFSETS_FILE.read_text())
-        build_id = None
-        import find_offsets
-
-        build_id = find_offsets.current_build_id()
-        if build_id and data.get("build_id") == build_id:
-            return data["offsets"]
-    print("[*] offsets missing/stale, resolving...")
+def load_offsets() -> tuple[str, dict]:
+    """(build_id, offsets) for the installed Chrome, resolving if stale."""
     import find_offsets
 
+    if OFFSETS_FILE.exists():
+        data = json.loads(OFFSETS_FILE.read_text())
+        build_id = find_offsets.current_build_id()
+        if build_id and data.get("build_id") == build_id:
+            return build_id, data["offsets"]
+    print("[*] offsets missing/stale, resolving...")
     if find_offsets.main() != 0:
         sys.exit("offset resolution failed")
-    return json.loads(OFFSETS_FILE.read_text())["offsets"]
+    data = json.loads(OFFSETS_FILE.read_text())
+    return data["build_id"], data["offsets"]
+
+
+def refresh_offsets(build_id: str, offsets: dict) -> tuple[str, dict]:
+    """Re-resolve offsets if the installed Chrome build changed."""
+    import find_offsets
+
+    cur = find_offsets.current_build_id()
+    if not cur or cur == build_id:
+        return build_id, offsets
+    print(f"[*] chrome build changed ({build_id} -> {cur}), re-resolving offsets")
+    if find_offsets.main() != 0:
+        print("[!] offset re-resolution failed; will retry on next attach")
+        return build_id, offsets
+    data = json.loads(OFFSETS_FILE.read_text())
+    return data["build_id"], data["offsets"]
+
+
+def build_js(offsets: dict) -> str:
+    js = HOOK_JS.replace("%MODULE%", MODULE_NAME)
+    js = js.replace("%ALLOW_VALUE%", str(offsets.get("allow_value", 1)))
+    return js.replace("OFFSET_ACCEPT_DEBUGGING", str(offsets["accept_debugging"]))
 
 
 def browser_pids() -> list[int]:
@@ -172,59 +199,105 @@ def browser_pids_linux() -> list[int]:
     ]
 
 
+RESCAN_INTERVAL = 2.0
+ATTACH_RETRY_INTERVAL = 10.0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--status", action="store_true", help="print offsets and exit")
     args = ap.parse_args()
 
-    offsets = load_offsets()
+    build_id, offsets = load_offsets()
     print(f"[*] offsets: {json.dumps(offsets)}")
     if args.status:
         return 0
 
-    pids = browser_pids()
-    if not pids:
-        sys.exit("no running Chrome browser process found")
-    print(f"[*] browser process(es): {pids}")
+    sessions: dict[int, object] = {}
+    scripts: dict[int, object] = {}
+    last_attempt: dict[int, float] = {}
+    stopping = False
+    hint_shown = False
 
-    js = HOOK_JS.replace("%MODULE%", MODULE_NAME)
-    js = js.replace("%ALLOW_VALUE%", str(offsets.get("allow_value", 1)))
-    js = js.replace("OFFSET_ACCEPT_DEBUGGING", str(offsets["accept_debugging"]))
+    def on_detached(pid: int, reason, *_rest) -> None:
+        if stopping:
+            return
+        sessions.pop(pid, None)
+        scripts.pop(pid, None)
+        print(f"[!] chrome:{pid} gone ({reason}); will re-hook when it restarts")
 
-    sessions = []
-    for pid in pids:
+    def try_attach(pid: int) -> bool:
+        nonlocal build_id, offsets, hint_shown
+        # Chrome may have been updated since the last attach.
+        build_id, offsets = refresh_offsets(build_id, offsets)
+        import find_offsets
+
+        cur = find_offsets.current_build_id()
+        if cur and cur != build_id:
+            # Offsets are stale for this process; retry next cycle rather than
+            # hook a wrong address.
+            return False
+        session = None
         try:
             session = frida.attach(pid)
+            script = session.create_script(build_js(offsets))
+            script.on(
+                "message",
+                lambda msg, _data=None, _pid=pid: print(
+                    f"[chrome:{_pid}] {msg.get('payload', msg)}"
+                ),
+            )
+            script.load()
         except Exception as e:
             print(f"[!] attach {pid} failed: {e}")
-            if IS_DARWIN:
+            if IS_DARWIN and not hint_shown:
+                hint_shown = True
                 print("    hint: macOS needs task_for_pid permission. Run with sudo or")
                 print(
                     "    codesign the python interpreter with com.apple.security.cs.debugger"
                 )
                 print("    (see README).")
-            continue
-        script = session.create_script(js)
-        script.on(
-            "message",
-            lambda msg, _data=None, _pid=pid: print(
-                f"[chrome:{_pid}] {msg.get('payload', msg)}"
-            ),
+            if session is not None:
+                try:
+                    session.detach()
+                except Exception:
+                    pass
+            return False
+        session.on(
+            "detached", lambda reason, *rest, _pid=pid: on_detached(_pid, reason, *rest)
         )
-        script.load()
-        sessions.append(session)
+        sessions[pid] = session
+        scripts[pid] = script
         print(f"[+] hooked pid {pid}")
+        return True
 
-    if not sessions:
-        sys.exit("could not hook any Chrome process")
+    print("[*] watching for Chrome - Ctrl-C to unhook and exit")
+    # frida steals signal handlers while attached, so re-arm ours every cycle
+    # and wake via an Event instead of relying on KeyboardInterrupt.
+    stop = threading.Event()
 
-    print("[*] running - Ctrl-C to unhook and exit")
+    def request_stop(_signum=None, _frame=None) -> None:
+        stop.set()
+
     try:
         while True:
-            time.sleep(1)
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                signal.signal(sig, request_stop)
+            for pid in browser_pids():
+                if pid in sessions:
+                    continue
+                now = time.monotonic()
+                if now - last_attempt.get(pid, 0.0) < ATTACH_RETRY_INTERVAL:
+                    continue
+                last_attempt[pid] = now
+                try_attach(pid)
+            if stop.wait(RESCAN_INTERVAL):
+                break
     except KeyboardInterrupt:
-        print("\n[*] detaching (stock behavior restored)")
-    for s in sessions:
+        pass
+    print("\n[*] detaching (stock behavior restored)")
+    stopping = True
+    for s in sessions.values():
         try:
             s.detach()
         except Exception:
