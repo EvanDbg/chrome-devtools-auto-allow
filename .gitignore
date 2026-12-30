@@ -1,4 +1,6 @@
 offsets.json
+auto_allow.log
+auto_allow.error.log
 # Python-generated files
 __pycache__/
 *.py[oc]

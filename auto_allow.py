@@ -23,6 +23,10 @@ macOS notes:
   - Attaching Frida to Chrome requires task_for_pid permission: run as root,
     or give the Python interpreter the debugger entitlement once (see README),
     e.g. an ad-hoc signed `com.apple.security.cs.debugger`.
+
+Windows notes:
+  - The code lives in chrome.dll, loaded by the browser process.
+  - The controller must run at the same or a higher integrity level than Chrome.
 """
 
 from __future__ import annotations
@@ -41,7 +45,14 @@ import frida
 HERE = Path(__file__).parent
 OFFSETS_FILE = HERE / "offsets.json"
 IS_DARWIN = sys.platform == "darwin"
-MODULE_NAME = "Google Chrome Framework" if IS_DARWIN else "chrome"
+IS_WINDOWS = sys.platform == "win32"
+MODULE_NAME = (
+    "Google Chrome Framework"
+    if IS_DARWIN
+    else "chrome.dll"
+    if IS_WINDOWS
+    else "chrome"
+)
 
 HOOK_JS = """
 'use strict';
@@ -145,6 +156,8 @@ def browser_pids() -> list[int]:
     chrome itself (zygotes/renderers are sandboxed children with --type=)."""
     if IS_DARWIN:
         return browser_pids_darwin()
+    if IS_WINDOWS:
+        return browser_pids_windows()
     return browser_pids_linux()
 
 
@@ -196,6 +209,58 @@ def browser_pids_linux() -> list[int]:
         pid
         for pid, (ppid, has_type) in info.items()
         if not has_type and ppid not in info
+    ]
+
+
+def browser_pids_windows() -> list[int]:
+    """Use WMI to find top-level chrome.exe processes on Windows."""
+    command = (
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        "Select-Object ProcessId,ParentProcessId,CommandLine | "
+        "ConvertTo-Json -Compress"
+    )
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                command,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return []
+        rows = json.loads(result.stdout)
+        if isinstance(rows, dict):
+            rows = [rows]
+        if not isinstance(rows, list):
+            return []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return []
+
+    info: dict[int, tuple[int, str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            pid = int(row["ProcessId"])
+            ppid = int(row["ParentProcessId"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        args = row.get("CommandLine") or ""
+        info[pid] = (ppid, args)
+    return [
+        pid
+        for pid, (ppid, args) in info.items()
+        if "--type=" not in args.lower() and ppid not in info
     ]
 
 
@@ -257,6 +322,15 @@ def main() -> int:
                     "    codesign the python interpreter with com.apple.security.cs.debugger"
                 )
                 print("    (see README).")
+            elif IS_WINDOWS and not hint_shown:
+                hint_shown = True
+                print(
+                    "    hint: Windows requires this process to run at the same or higher"
+                )
+                print(
+                    "    integrity level as Chrome. Run the terminal as Administrator"
+                )
+                print("    if Chrome is elevated.")
             if session is not None:
                 try:
                     session.detach()

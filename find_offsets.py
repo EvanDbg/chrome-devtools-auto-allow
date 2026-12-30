@@ -17,12 +17,19 @@ macOS/arm64 chain: same anchors, different encodings. The thunk references the
 string via `adrp+add`; function bodies are delimited by `brk` filler; the thunk
 address is materialized inside AcceptDebugging with a single `adr` (Mach-O lld
 relaxes adrp+add -> adr for nearby targets), which is stored at bind state +8.
+
+Windows/x86-64 chain: the Chrome code lives in `chrome.dll` (PE). The same
+RIP-relative `lea` anchors locate the wrapper and AcceptDebugging. Function
+boundaries come from the PE `.pdata` Runtime Function table and cached offsets
+are RVAs from the module image base.
 """
 
 from __future__ import annotations
 
 import json
 import mmap
+import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -35,6 +42,7 @@ CACHE_FILE = Path(__file__).parent / "offsets.json"
 HISTOGRAM = b"DevTools.RemoteDebugging.ConnectionPermission\x00"
 
 IS_DARWIN = sys.platform == "darwin"
+IS_WINDOWS = sys.platform == "win32"
 CHROME_BIN = Path(
     "/Applications/Google Chrome.app/Contents/Frameworks/"
     "Google Chrome Framework.framework/Versions/Current/Google Chrome Framework"
@@ -43,11 +51,52 @@ CHROME_BIN = Path(
 )
 
 
+def windows_chrome_bin() -> Path | None:
+    """Find the newest installed stable Chrome DLL on Windows."""
+    if not IS_WINDOWS:
+        return None
+    override = os.environ.get("CHROME_DLL")
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_file() else None
+    roots = []
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        value = os.environ.get(variable)
+        if value:
+            roots.append(Path(value) / "Google/Chrome/Application")
+    candidates: list[tuple[tuple[int, ...], Path]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir() or not re.fullmatch(r"\d+(?:\.\d+)*", child.name):
+                continue
+            dll = child / "chrome.dll"
+            if dll.is_file():
+                candidates.append((tuple(int(x) for x in child.name.split(".")), dll))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
+
+
 def current_build_id() -> str | None:
     """Build identifier of the current Chrome binary (fast, cache check)."""
     try:
         if IS_DARWIN:
             return MachOMap(CHROME_BIN, parse_segs=False).build_id
+        if IS_WINDOWS:
+            path = windows_chrome_bin()
+            if path is None:
+                return None
+            pe = PEMap(path)
+            try:
+                return pe.build_id
+            finally:
+                pe.close()
         import re
         import subprocess
 
@@ -56,8 +105,169 @@ def current_build_id() -> str | None:
         ).stdout
         m = re.search(r"[0-9a-f]{40}", out)
         return m.group(0) if m else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, struct.error):
         return None
+
+
+# ---------------------------------------------------------------------------
+# Windows / PE
+# ---------------------------------------------------------------------------
+
+
+class PEMap:
+    """Read the x64 Chrome PE image and its exception function table."""
+
+    IMAGE_DIRECTORY_ENTRY_EXCEPTION = 3
+    IMAGE_DIRECTORY_ENTRY_DEBUG = 6
+    IMAGE_DEBUG_TYPE_CODEVIEW = 2
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._f = open(path, "rb")
+        self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
+        mm = self._mm
+        if mm[0:2] != b"MZ":
+            raise ValueError(f"not a PE image: {path}")
+        self.pe_offset = struct.unpack_from("<I", mm, 0x3C)[0]
+        if mm[self.pe_offset : self.pe_offset + 4] != b"PE\0\0":
+            raise ValueError(f"invalid PE signature: {path}")
+
+        coff = self.pe_offset + 4
+        machine, nsects, _, _, _, opt_size, _ = struct.unpack_from(
+            "<HHIIIHH", mm, coff
+        )
+        if machine != 0x8664:
+            raise ValueError(f"Chrome image is not x64 (machine={machine:#x})")
+        opt = coff + 20
+        magic = struct.unpack_from("<H", mm, opt)[0]
+        if magic != 0x20B:
+            raise ValueError(f"unsupported PE optional header {magic:#x}")
+        self.image_base = struct.unpack_from("<Q", mm, opt + 24)[0]
+        self.size_of_image = struct.unpack_from("<I", mm, opt + 56)[0]
+        self.timestamp = struct.unpack_from("<I", mm, coff + 4)[0]
+        n_dirs = struct.unpack_from("<I", mm, opt + 108)[0]
+        dirs = opt + 112
+        self.directories: list[tuple[int, int]] = []
+        for i in range(min(n_dirs, 16)):
+            self.directories.append(struct.unpack_from("<II", mm, dirs + i * 8))
+
+        self.sections: list[tuple[str, int, int, int, int, int]] = []
+        section_table = opt + opt_size
+        for i in range(nsects):
+            p = section_table + i * 40
+            name = bytes(mm[p : p + 8]).rstrip(b"\0").decode(
+                "ascii", errors="replace"
+            )
+            virtual_size, virtual_address, raw_size, raw_offset = struct.unpack_from(
+                "<IIII", mm, p + 8
+            )
+            characteristics = struct.unpack_from("<I", mm, p + 36)[0]
+            self.sections.append(
+                (
+                    name,
+                    virtual_address,
+                    virtual_size,
+                    raw_offset,
+                    raw_size,
+                    characteristics,
+                )
+            )
+
+        self.text_base, self.text = self.exec_seg()
+        self.build_id = self._build_id()
+
+    def _directory(self, index: int) -> tuple[int, int]:
+        return self.directories[index] if index < len(self.directories) else (0, 0)
+
+    def close(self) -> None:
+        self.text = None
+        self._mm.close()
+        self._f.close()
+
+    def _build_id(self) -> str:
+        """Use the CodeView GUID when present, with a PE metadata fallback."""
+        debug_rva, debug_size = self._directory(self.IMAGE_DIRECTORY_ENTRY_DEBUG)
+        if debug_rva and debug_size:
+            try:
+                off = self.rva_to_offset(debug_rva)
+                for p in range(off, off + debug_size, 28):
+                    if p + 28 > len(self._mm):
+                        break
+                    typ = struct.unpack_from("<I", self._mm, p + 12)[0]
+                    data_size = struct.unpack_from("<I", self._mm, p + 16)[0]
+                    raw_ptr = struct.unpack_from("<I", self._mm, p + 24)[0]
+                    if typ != self.IMAGE_DEBUG_TYPE_CODEVIEW or data_size < 24:
+                        continue
+                    if raw_ptr + data_size > len(self._mm):
+                        continue
+                    data = self._mm[raw_ptr : raw_ptr + data_size]
+                    if data[:4] == b"RSDS":
+                        guid = data[4:20].hex()
+                        age = struct.unpack_from("<I", data, 20)[0]
+                        return f"rsds:{guid}:{age}"
+            except (OSError, ValueError, struct.error):
+                pass
+        return f"pe:{self.timestamp:08x}:{self.size_of_image:08x}:{len(self._mm):x}"
+
+    def rva_to_offset(self, rva: int) -> int:
+        for _, va, virtual_size, raw_offset, raw_size, _ in self.sections:
+            span = max(virtual_size, raw_size)
+            if va <= rva < va + span:
+                off = raw_offset + (rva - va)
+                if off >= len(self._mm):
+                    break
+                return off
+        raise ValueError(f"RVA {rva:#x} not mapped")
+
+    def read(self, rva: int, n: int) -> bytes:
+        off = self.rva_to_offset(rva)
+        return self._mm[off : off + n]
+
+    def find(self, needle: bytes) -> int:
+        for _, va, _, raw_offset, raw_size, _ in self.sections:
+            off = self._mm.find(needle, raw_offset, raw_offset + raw_size)
+            if off >= 0:
+                return va + off - raw_offset
+        return -1
+
+    def exec_seg(self) -> tuple[int, np.ndarray]:
+        executable = [
+            s for s in self.sections if s[5] & 0x20000000 and s[4] > 0
+        ]
+        if not executable:
+            raise ValueError("PE image has no executable section")
+        # Chrome's code is in .text. Prefer it if the image has auxiliary code
+        # sections, otherwise choose the largest executable section.
+        sec = next((s for s in executable if s[0] == ".text"), max(executable, key=lambda s: s[4]))
+        _, va, _, raw_offset, raw_size, _ = sec
+        return va, np.frombuffer(self._mm, dtype=np.uint8, count=raw_size, offset=raw_offset)
+
+    def function_range(self, rva: int) -> tuple[int, int] | None:
+        """Return the Windows x64 Runtime Function containing an RVA."""
+        exc_rva, exc_size = self._directory(self.IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        if not exc_rva or exc_size < 12:
+            return None
+        off = self.rva_to_offset(exc_rva)
+        count = exc_size // 12
+        lo, hi = 0, count
+        while lo < hi:
+            mid = (lo + hi) // 2
+            p = off + mid * 12
+            begin, end, _ = struct.unpack_from("<III", self._mm, p)
+            if rva < begin:
+                hi = mid
+            elif rva >= end:
+                lo = mid + 1
+            else:
+                return begin, end
+        return None
+
+
+def find_func_start_pe(pe: PEMap, rva: int) -> int:
+    bounds = pe.function_range(rva)
+    if bounds is None:
+        return find_func_start_x86(pe.text_base, pe.text, rva - pe.text_base)
+    return bounds[0]
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +412,81 @@ def main_linux() -> int:
     return write_cache(
         elf.build_id, accept_va - elf.text_base, lambda_va - elf.text_base
     )
+
+
+# ---------------------------------------------------------------------------
+# Windows / PE (x86-64)
+# ---------------------------------------------------------------------------
+
+
+def main_windows() -> int:
+    path = windows_chrome_bin()
+    if path is None:
+        print(
+            "FATAL: Google Chrome chrome.dll not found under the standard Windows install paths",
+            file=sys.stderr,
+        )
+        return 1
+    pe = PEMap(path)
+    print(f"chrome dll: {path}\nbuild id: {pe.build_id}")
+
+    str_rva = pe.find(HISTOGRAM)
+    if str_rva < 0:
+        print("FATAL: histogram string not found", file=sys.stderr)
+        return 1
+    print(f"histogram string @ RVA {str_rva:#x}")
+
+    text_rva, text = pe.text_base, pe.text
+    sites = find_lea_rip_xrefs(text_rva, text, str_rva)
+    print(f"lea xrefs to string: {[hex(v) for v in (text_rva + p for p in sites)]}")
+    if not sites:
+        print("FATAL: no code references the histogram string", file=sys.stderr)
+        return 1
+
+    lambda_va = find_func_start_pe(pe, text_rva + sites[0])
+    insns = disasm_x86(pe, lambda_va, 0x80)
+    dump("wrapper lambda (candidate)", insns[:24])
+    ops = [(i.mnemonic, i.op_str.replace(" ", "")) for i in insns[:24]]
+    ok = (
+        any(m == "mov" and o.endswith(",edx") for m, o in ops)
+        and any(m == "cmp" and o.endswith(",1") for m, o in ops)
+        and any(m == "mov" and "+0x28]" in o for m, o in ops)
+    )
+    print(f"lambda verified @ {lambda_va:#x}: {ok}")
+    if not ok:
+        print("WARN: lambda shape mismatch, inspect the disasm above")
+
+    a_sites = find_lea_rip_xrefs(text_rva, text, lambda_va)
+    if not a_sites:
+        print(
+            "FATAL: nothing references the lambda (AcceptDebugging not found)",
+            file=sys.stderr,
+        )
+        return 1
+    accept_va = None
+    for p in a_sites:
+        insn = next(
+            Cs(CS_ARCH_X86, CS_MODE_64).disasm(
+                bytes(text[p : p + 16]), text_rva + p
+            ),
+            None,
+        )
+        if insn is not None and insn.mnemonic == "lea" and not insn.op_str.startswith(
+            "rcx"
+        ):
+            accept_va = find_func_start_pe(pe, text_rva + p)
+            break
+    if accept_va is None:
+        print("FATAL: no functor-argument xref to lambda found", file=sys.stderr)
+        return 1
+    dump(
+        "ChromeDevToolsManagerDelegate::AcceptDebugging (candidate)",
+        disasm_x86(pe, accept_va, 0x200),
+    )
+
+    # PE offsets are RVAs from the module image base. Frida adds them to the
+    # ASLR-adjusted module base in the target process.
+    return write_cache(pe.build_id, accept_va, lambda_va)
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +725,8 @@ def write_cache(build_id: str, accept_off: int, lambda_off: int) -> int:
 def main() -> int:
     if IS_DARWIN:
         return main_darwin()
+    if IS_WINDOWS:
+        return main_windows()
     return main_linux()
 
 

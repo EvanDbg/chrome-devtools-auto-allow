@@ -2,7 +2,7 @@
 
 用 Frida hook 正在运行的 Google Chrome，让「要允许远程调试吗？」许可弹窗**在出现之前就被自动允许**——`chrome-devtools-mcp --autoConnect` 等工具连接时不再弹窗、不再抢窗口焦点。
 
-支持平台：**Linux (x86-64)** 与 **macOS (arm64, Apple Silicon)**。
+支持平台：**Linux (x86-64)**、**macOS (arm64, Apple Silicon)** 与 **Windows (x86-64)**。
 
 ## 原理
 
@@ -21,6 +21,7 @@ content → ChromeDevToolsManagerDelegate::AcceptDebugging(AcceptCallback)
 - `find_offsets.py` — 在 stripped 的 Chrome 二进制里定位两个目标函数，结果按 build id / UUID 缓存在 `offsets.json`，Chrome 升级后自动重算。
   - **Linux**：`/opt/google/chrome/chrome`（ELF）。锚点：直方图名字符串的 `lea rip` 交叉引用 → wrapper lambda；再筛 `lea rsi/rdx`（BindOnce functor 实参，`lea rcx` 是 CFI 校验）→ `AcceptDebugging`。函数边界：int3。
   - **macOS**：`Google Chrome Framework.framework`（Mach-O arm64 slice）。锚点相同，编码不同：字符串经 `adrp+add` 引用 → thunk；thunk 在 `AcceptDebugging` 内联的 BindOnce 构造里经单条 `adr` 物化 → 容器函数即 `AcceptDebugging`（虚函数，vtable `+0xb8`，尾调 `DevToolsConnectionDialog::Show`）。函数边界：`brk` 填充。
+  - **Windows**：版本目录中的 `chrome.dll`（PE x64）。自动搜索 Stable Chrome 的常见安装位置，使用同样的 `lea rip` 锚点，并通过 `.pdata` Runtime Function 表确定函数边界。偏移按 PE image base 的 RVA 缓存。
 - `auto_allow.py` — 找到浏览器主进程（无 `--type=` 且父进程不是 chrome），Frida attach 并 `Interceptor.replace`。之后进入监督模式：Chrome 重启/新开浏览器进程后自动重新 attach 并 hook；检测到 Chrome build 变化时先重算偏移。Ctrl-C（或 SIGTERM）退出即恢复 Chrome 原始行为。
 
 ## 用法
@@ -56,9 +57,18 @@ macOS 上普通用户拿不到 Chrome（hardened runtime，无 `get-task-allow`�
 
 2. **直接用 sudo 运行**：`sudo uv run auto_allow.py`。
 
+## Windows 额外说明
+
+Windows 版本支持 x64 Chrome，代码位于 `chrome.dll`，不是启动器 `chrome.exe`。
+脚本通过 WMI 查询 `chrome.exe` 的父进程和命令行，只附加到不带 `--type=` 的浏览器主进程。
+运行脚本的终端需要与 Chrome 处于相同或更高的完整性级别。Chrome 以管理员身份运行时，请用管理员终端运行脚本。
+自定义安装路径可以通过 `CHROME_DLL` 环境变量指定 `chrome.dll` 的完整路径。
+
 ## 注意
 
 - Linux 需要能 ptrace Chrome：本机 `kernel.yama.ptrace_scope=0` 且 SELinux enforcing 下 unconfined 域可附加；若失败检查这两项。
+- Windows 可能受管理员权限、企业安全软件或 EDR 注入策略影响。遇到 attach 失败时先确认脚本与 Chrome 的权限级别一致。
 - hook 期间 Chrome 的所有远程调试连接都会被无条件允许——这只该在受信环境使用。
 - Chrome 自动升级后无需手动做什么：脚本运行中检测到 build 变化会自动重新解析偏移再 hook 新进程。
 - 目前 macOS 仅覆盖了 arm64 slice（Apple Silicon）；Intel Mac（框架的 x86_64 slice）未实现。
+- Windows 目前仅覆盖 x86-64，Windows ARM64 未实现。
